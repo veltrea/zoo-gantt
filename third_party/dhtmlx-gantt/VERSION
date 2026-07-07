@@ -1,0 +1,13 @@
+dhtmlx-gantt (DHTMLX Gantt, Community Edition)
+version : 10.0.0
+license : MIT (LICENSE.md — © 2026 XB Software Ltd.)
+source  : npm  `npm pack dhtmlx-gantt@10`  (registry.npmjs.org)
+sha1    : f991e69071b301bdbff699cc6a25562acd4659b1  (dhtmlx-gantt-10.0.0.tgz)
+fetched : 2026-07-05
+files   : dhtmlxgantt.js (627 KB, UMD), dhtmlxgantt.css (143 KB), LICENSE.md, README.md
+
+NOTE — DO NOT downgrade below v10.
+  v9 and earlier "Standard" editions were GPLv2. The Community Edition became
+  MIT starting at v10.0.0 (verified from this tarball's LICENSE.md + README).
+  Bumping this vendored copy: re-check LICENSE.md is still MIT, update the
+  version/sha here, re-run tools/embed_gantt.py, and rebuild.

@@ -1,0 +1,36 @@
+// ZooGantt.rc — Windows resource (VERSIONINFO).
+//
+// VS_VERSION_INFO — FileMaker Server(fmsase)はプラグインをロードする前に PE の
+// バージョン情報をプリフライト検査し、無いと「不正プラグイン」として実行前に弾く。
+// Pro は寛容なので無くても動くが、あって損は無い(Server では zgt_* は #NOGUI)。
+// このプラグインは x64 専用なので FM11 用 STRINGTABLE は持たない。
+#include <winres.h>
+
+1 VERSIONINFO
+ FILEVERSION    0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_DLL
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "veltrea"
+            VALUE "FileDescription",  "ZooGantt - Gantt chart editor and PDF/PNG export for FileMaker"
+            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "InternalName",     "ZooGantt"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 veltrea. Bundles DHTMLX Gantt Community Edition (MIT)."
+            VALUE "OriginalFilename", "ZooGantt.fmx64"
+            VALUE "ProductName",      "ZooGantt"
+            VALUE "ProductVersion",   "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

@@ -1,0 +1,2 @@
+0a0ca243b68fd55537884358b6280cbd7f3db27c302f2a73b991e2cbe548ea81  ZooGantt-0.1.0-macOS.zip
+e0b47090376168f0b25eb9d70acacc2d161f5fcfb7dba7d80bb535b9eea7a8fe  ZooGantt-0.1.0-win-x64.zip

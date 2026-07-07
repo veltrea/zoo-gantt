@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<!--
+  gantt.html — ZooGantt のガントエディタ本体(自己完結 HTML)。
+
+  ネイティブ(Mac=WKWebView / Win=WebView2)にモーダル表示され、DHTMLX Gantt
+  (Community v10 / MIT)でタスクの日程・依存・階層を編集して、編集後のタスク JSON を返す。
+  加えて export モードでは、ツールバー無し・全体サイズ固定で描画し、描画完了を native に
+  通知する(native が createPDF / PrintToPdf で PDF/PNG 化する)。
+
+  ブリッジ規約(ネイティブ ⇄ JS):
+    JS → native : sendToHost(obj)
+        {action:'ready'}                          ロード完了(これを受けて native が setup/setTasks)
+        {action:'ok', tasks}                       OK 確定。tasks = 正規化済み {"data":[...],"links":[...]}
+        {action:'cancel'}                          キャンセル
+        {action:'rendered', format, paper, w, h}   export: 描画完了(native が PDF/PNG 化)
+        {action:'error', code}                     'parse' = tasks JSON 展開失敗
+    native → JS :
+        window.zgtSetup(optionsJson, locale, mode) mode='edit'|'export'。options は検証済み JSON
+        window.zgtSetTasks(tasksJson)              tasks を parse(空 {} で白紙)
+
+  日付は入出力とも "YYYY-MM-DD" 固定(gantt.config.date_format = "%Y-%m-%d")。
+  新規タスク(入力に無い id)は確定時 "new_N" 連番に正規化して返す。progress は 0–1。
+  ブラウザ単体テスト: ネイティブブリッジが無いのでモックパネルを表示する。
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Gantt</title>
+<link rel="stylesheet" href="dhtmlxgantt.css">
+<style>
+  :root {
+    --bg: #1e1f22; --panel: #2b2d31; --panel2: #232428; --border: #3a3c42;
+    --text: #e8e9eb; --muted: #9a9ca3; --accent: #4a9eff; --danger: #ff5f57;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 13px/1.4 -apple-system, "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
+    display: flex; flex-direction: column;
+  }
+  .bar { background: var(--panel); border-bottom: 1px solid var(--border);
+         display: flex; align-items: center; gap: 6px; padding: 6px 10px; flex-wrap: nowrap;
+         user-select: none; -webkit-user-select: none; }
+  .grp { display: flex; align-items: center; gap: 4px; }
+  .seg { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .seg button { border-radius: 0; border: none; }
+  .seg button.on { background: var(--accent); color: #fff; }
+  .sep { width: 1px; height: 20px; background: var(--border); margin: 0 4px; }
+  .sp { flex: 1; }
+  button {
+    background: transparent; color: var(--text); border: 1px solid transparent;
+    border-radius: 6px; padding: 5px 12px; font: inherit; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { background: rgba(255,255,255,.07); }
+  button:active { background: rgba(255,255,255,.12); }
+  button:disabled { opacity: .35; cursor: default; }
+  button:disabled:hover { background: transparent; }
+  button.primary { background: var(--accent); color: #fff; padding: 5px 22px; }
+  button.primary:hover { filter: brightness(1.1); }
+  button.danger:hover { background: rgba(255,95,87,.18); color: var(--danger); }
+
+  /* ガント本体は白背景(工程表・PDF 出力に適する)。ツールバーだけダーク。 */
+  #wrap { flex: 1; position: relative; overflow: hidden; background: #fff; }
+  #gantt_here { position: absolute; inset: 0; }
+
+  .foot { background: var(--panel); border-top: 1px solid var(--border);
+          display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+          user-select: none; -webkit-user-select: none; }
+
+  /* 休日網掛け・今日線(marker は PRO のため timeline_cell_class で自前描画) */
+  .gantt_task_cell.zgt-nonwork { background-color: #f2f3f5; }
+  .gantt_task_cell.zgt-today { background-color: rgba(74,158,255,.14); }
+  .gantt_scale_cell.zgt-nonwork { background-color: #eceef1; }
+
+  /* export モード: ツールバー/フッター/モックを隠し、白紙にガント全体を通常フローで並べる。
+     編集用の flex/absolute レイアウトを解除して gantt_here をコンテンツ全高に伸ばし、
+     autosize=xy と併せて全タスクを 1 枚に描画する(縮小は native の PDF 化が担う)。 */
+  html.export, body.export { overflow: visible !important; height: auto !important; }
+  body.export { background: #fff; display: block; }
+  body.export .bar, body.export .foot, body.export #mock { display: none !important; }
+  body.export #wrap { flex: none; position: static; overflow: visible; background: #fff; }
+  body.export #gantt_here { position: static; inset: auto; }
+  #exportHeader { display: none; }
+  body.export #exportHeader { display: block; padding: 14px 18px 10px;
+    font: 600 18px/1.3 -apple-system, "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
+    color: #1a1a1a; }
+
+  /* 自前 confirm(WKWebView は window.confirm に UIDelegate が要るため使わない) */
+  #ovl { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: none;
+         align-items: center; justify-content: center; z-index: 50; }
+  #ovl.show { display: flex; }
+  #ovl .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+              padding: 20px 24px; min-width: 300px; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+  #ovl .msg { margin-bottom: 16px; }
+  #ovl .btns { display: flex; justify-content: flex-end; gap: 8px; }
+
+  /* ブラウザ単体テスト用モックパネル */
+  #mock { position: fixed; right: 10px; bottom: 56px; z-index: 40; background: var(--panel2);
+          border: 1px dashed var(--muted); border-radius: 8px; padding: 8px; display: none;
+          flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+  #mock.show { display: flex; }
+  #mock button { border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+
+<div class="bar" id="toolbar">
+  <div class="grp">
+    <button id="btnAdd"></button>
+    <button id="btnDel" class="danger"></button>
+  </div>
+  <div class="sep"></div>
+  <div class="grp">
+    <span style="color:var(--muted)" id="scaleLbl"></span>
+    <div class="seg" id="scaleSeg">
+      <button data-scale="day"></button>
+      <button data-scale="week"></button>
+      <button data-scale="month"></button>
+    </div>
+  </div>
+  <div class="sep"></div>
+  <button id="btnToday"></button>
+  <button id="btnReset"></button>
+  <div class="sp"></div>
+  <button id="btnCancel"></button>
+  <button id="btnOK" class="primary">OK</button>
+</div>
+
+<div id="wrap">
+  <div id="exportHeader"></div>
+  <div id="gantt_here"></div>
+</div>
+
+<div class="foot">
+  <span id="hint" style="color:var(--muted)"></span>
+  <div class="sp"></div>
+  <span id="countLbl" style="color:var(--muted)"></span>
+</div>
+
+<div id="ovl">
+  <div class="box">
+    <div class="msg" id="ovlMsg"></div>
+    <div class="btns">
+      <button id="ovlNo"></button>
+      <button id="ovlYes" class="primary"></button>
+    </div>
+  </div>
+</div>
+
+<div id="mock">
+  <b>mock (browser test)</b>
+  <button id="mockGen50">generate 50 tasks</button>
+  <button id="mockGen500">load 500 tasks</button>
+  <button id="mockBlank">blank</button>
+  <label><input type="checkbox" id="mockJa"> Japanese UI</label>
+  <label><input type="checkbox" id="mockExport"> export mode</label>
+</div>
+
+<script src="dhtmlxgantt.js"></script>
+<script>
+'use strict';
+
+/* ============================== i18n ==================================== */
+
+const STR = {
+  en: {
+    add:'+ Task', del:'Delete', scale:'Scale', day:'Day', week:'Week', month:'Month',
+    today:'Today', reset:'Reset', cancel:'Cancel', ok:'OK',
+    colTask:'Task', colStart:'Start', colDur:'Days',
+    confirmDiscard:'Discard changes and close?', confirmReset:'Revert to the state when opened?',
+    yes:'Yes', no:'No', hint:'Drag bars to reschedule · drag between bars to link · double-click to edit',
+    count:'tasks', title:'Gantt',
+  },
+  ja: {
+    add:'＋タスク', del:'削除', scale:'スケール', day:'日', week:'週', month:'月',
+    today:'今日へ', reset:'リセット', cancel:'キャンセル', ok:'OK',
+    colTask:'タスク名', colStart:'開始', colDur:'期間',
+    confirmDiscard:'変更を破棄して閉じますか？', confirmReset:'開いた時点の状態に戻しますか？',
+    yes:'はい', no:'いいえ', hint:'バーをドラッグで日程変更・バー間ドラッグで依存線・ダブルクリックで編集',
+    count:'件', title:'工程表',
+  },
+};
+let L = STR.en;
+
+/* ============================ ホストブリッジ ============================== */
+
+function hasNativeBridge () {
+  return !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.zoogantt)
+      || !!(window.chrome && window.chrome.webview);
+}
+function sendToHost (msg) {
+  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.zoogantt) {
+    window.webkit.messageHandlers.zoogantt.postMessage(msg); return;
+  }
+  if (window.chrome && window.chrome.webview) {
+    // Windows: 大きい tasks JSON を native 側でパースせずに済むようプレフィックス分割で送る。
+    const cw = window.chrome.webview;
+    switch (msg.action) {
+      case 'ok':       cw.postMessage('ZGT:OK:' + msg.tasks); break;
+      case 'rendered': cw.postMessage('ZGT:RENDERED:' + msg.format + ',' + msg.paper + ',' +
+                                      msg.w + ',' + msg.h); break;
+      case 'ready':    cw.postMessage('ZGT:READY:'); break;
+      case 'error':    cw.postMessage('ZGT:ERROR:' + (msg.code || '')); break;
+      default:         cw.postMessage('ZGT:CANCEL:');
+    }
+    return;
+  }
+  if (window.zooBridge) window.zooBridge.postMessage(msg);   // ブラウザ単体テスト用モック
+}
+
+// Windows (WebView2): native → JS は PostWebMessageAsString のプレフィックス規約で受ける。
+// Mac は evaluateJavaScript で window.zgtSetup / zgtSetTasks を直接呼ぶのでここは通らない。
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener('message', e => {
+    const s = String(e.data);
+    if (s.lastIndexOf('ZGTSETUP:', 0) === 0) {         // ZGTSETUP:<mode>:<locale>:<optionsJson>
+      const rest = s.slice(9);
+      const i1 = rest.indexOf(':');
+      const i2 = rest.indexOf(':', i1 + 1);
+      window.zgtSetup(rest.slice(i2 + 1), rest.slice(i1 + 1, i2), rest.slice(0, i1));
+    } else if (s.lastIndexOf('ZGTTASKS:', 0) === 0) {
+      window.zgtSetTasks(s.slice(9));
+    }
+  });
+}
+
+/* ============================== 状態 ===================================== */
+
+const opts = {
+  title: '', scale: 'day', readOnly: false, columns: null,
+  workdays: [1, 2, 3, 4, 5], holidays: [], range: null,
+  format: 'pdf', paper: 'A4', titleText: '',
+};
+let mode = 'edit';                 // 'edit' | 'export'
+let originalIds = new Set();        // 入力時の既存タスク id(新規判定用)
+let initialTasksJson = '{"data":[],"links":[]}';   // リセット用スナップショット
+let dirty = false;
+let holidaySet = new Set();         // "YYYY-MM-DD"
+let workdaySet = new Set([1, 2, 3, 4, 5]);
+let curScale = 'day';
+let renderedOnce = false;           // export: rendered 通知を 1 回だけ
+
+const $ = id => document.getElementById(id);
+
+/* ============================ 確認ダイアログ ============================== */
+
+let ovlCb = null;
+function ask (msg, cb) {
+  $('ovlMsg').textContent = msg;
+  ovlCb = cb;
+  $('ovl').classList.add('show');
+  $('ovlYes').focus();
+}
+$('ovlYes').addEventListener('click', () => { $('ovl').classList.remove('show'); if (ovlCb) ovlCb(true); });
+$('ovlNo').addEventListener('click', () => { $('ovl').classList.remove('show'); if (ovlCb) ovlCb(false); });
+
+/* ============================== 日付ユーティリティ ======================== */
+
+function ymd (date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return y + '-' + m + '-' + d;
+}
+function isWorkday (date) { return workdaySet.has(date.getDay()); }
+function isHoliday (date) { return holidaySet.has(ymd(date)); }
+let _today = ymd(new Date());
+function isToday (date) { return ymd(date) === _today; }
+
+/* ============================ スケール定義 =============================== */
+
+function applyScale (scale) {
+  curScale = scale;
+  const weekFmt = function (date) {
+    const end = gantt.date.add(date, 6, 'day');
+    const f = gantt.date.date_to_str('%m/%d');
+    return f(date) + '–' + f(end);
+  };
+  if (scale === 'month') {
+    gantt.config.scales = [
+      { unit: 'year', step: 1, format: '%Y' },
+      { unit: 'month', step: 1, format: '%F' },
+    ];
+    gantt.config.scale_height = 54;
+  } else if (scale === 'week') {
+    gantt.config.scales = [
+      { unit: 'month', step: 1, format: '%F %Y' },
+      { unit: 'week', step: 1, format: weekFmt },
+    ];
+    gantt.config.scale_height = 54;
+  } else {
+    gantt.config.scales = [
+      { unit: 'month', step: 1, format: '%F %Y' },
+      { unit: 'day', step: 1, format: '%j %D' },
+    ];
+    gantt.config.scale_height = 54;
+  }
+  document.querySelectorAll('#scaleSeg button').forEach(b =>
+    b.classList.toggle('on', b.dataset.scale === scale));
+  if (gantt.$container) gantt.render();
+}
+
+/* ============================ 列定義 ==================================== */
+
+function buildColumns () {
+  if (Array.isArray(opts.columns) && opts.columns.length) {
+    const cols = opts.columns.map(c => {
+      const col = { name: String(c.name || ''), label: c.label != null ? String(c.label) : '' };
+      if (c.width != null) col.width = c.width;
+      if (c.align) col.align = c.align;
+      if (col.name === 'text') col.tree = true;
+      return col;
+    });
+    if (!opts.readOnly) cols.push({ name: 'add', width: 44 });
+    return cols;
+  }
+  // 既定: id / タスク名 / 開始日 / 期間(SPEC §4.1)
+  const cols = [
+    { name: 'id', label: 'ID', align: 'center', width: 46 },
+    { name: 'text', label: L.colTask, tree: true, width: 190 },
+    { name: 'start_date', label: L.colStart, align: 'center', width: 108 },
+    { name: 'duration', label: L.colDur, align: 'center', width: 54 },
+  ];
+  if (!opts.readOnly) cols.push({ name: 'add', width: 44 });
+  return cols;
+}
+
+/* ============================ ガント設定 ================================= */
+
+function configureGantt () {
+  gantt.config.date_format = '%Y-%m-%d';        // 入出力の日付形式(時刻なし)
+  gantt.config.xml_date = '%Y-%m-%d';
+  gantt.config.readonly = !!opts.readOnly;
+  gantt.config.autofit = false;
+  gantt.config.grid_resize = true;
+  gantt.config.drag_progress = !opts.readOnly;
+  gantt.config.drag_links = !opts.readOnly;
+  gantt.config.details_on_dblclick = !opts.readOnly;
+  gantt.config.columns = buildColumns();
+
+  if (mode === 'export') {
+    gantt.config.autosize = 'xy';               // 全タスクを 1 枚に(縮小は native の PDF 化で)
+    gantt.config.smart_rendering = false;       // 仮想スクロールを切り全行を DOM 描画
+    gantt.config.static_background = true;       // 背景を全高で敷く(空行が白飛びしない)
+    gantt.config.readonly = true;
+    gantt.config.drag_links = false;
+    gantt.config.drag_progress = false;
+  }
+
+  if (opts.range && opts.range.start && opts.range.end) {
+    gantt.config.start_date = gantt.date.str_to_date('%Y-%m-%d')(opts.range.start);
+    gantt.config.end_date = gantt.date.add(
+      gantt.date.str_to_date('%Y-%m-%d')(opts.range.end), 1, 'day');
+    gantt.config.fit_tasks = false;
+  } else {
+    gantt.config.fit_tasks = true;              // タスク範囲に自動フィット
+  }
+
+  // 休日網掛け + 今日線(タイムライン本体)
+  gantt.templates.timeline_cell_class = function (task, date) {
+    let cls = '';
+    if (isHoliday(date) || !isWorkday(date)) cls += 'zgt-nonwork ';
+    if (mode !== 'export' && isToday(date)) cls += 'zgt-today';
+    return cls.trim();
+  };
+  // 休日網掛け(スケールヘッダ)
+  gantt.templates.scale_cell_class = function (date) {
+    return (isHoliday(date) || !isWorkday(date)) ? 'zgt-nonwork' : '';
+  };
+  // ツールチップ(依存やタイプの確認用)
+  gantt.templates.grid_folder = function () { return ''; };
+}
+
+let ganttInited = false;
+function ensureInit () {
+  if (ganttInited) return;
+  gantt.plugins({ tooltip: true });
+  configureGantt();
+  applyScale(opts.scale || 'day');
+  gantt.init('gantt_here');
+  ganttInited = true;
+
+  // 変更検知(キャンセル時の破棄確認用)
+  const markDirty = () => { dirty = true; updateCount(); };
+  ['onAfterTaskAdd', 'onAfterTaskUpdate', 'onAfterTaskDelete',
+   'onAfterLinkAdd', 'onAfterLinkUpdate', 'onAfterLinkDelete'].forEach(ev =>
+    gantt.attachEvent(ev, markDirty));
+
+  // export: 描画完了 → フォント確定 → native へ通知
+  gantt.attachEvent('onGanttRender', function () {
+    if (mode !== 'export' || renderedOnce) return;
+    renderedOnce = true;
+    const finish = () => {
+      const el = $('gantt_here');
+      const hdr = $('exportHeader');
+      const w = Math.max(el.scrollWidth, el.offsetWidth);
+      const h = (hdr && opts.titleText ? hdr.offsetHeight : 0) +
+                Math.max(el.scrollHeight, el.offsetHeight);
+      sendToHost({ action: 'rendered', format: opts.format, paper: opts.paper, w: w, h: h });
+    };
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(finish);
+    else finish();
+  });
+}
+
+/* ============================ ツールバー操作 ============================= */
+
+function addTask () {
+  if (opts.readOnly) return;
+  const sel = gantt.getSelectedId();
+  const today = ymd(new Date());
+  const t = { text: L.colTask, start_date: today, duration: 1, progress: 0 };
+  if (sel && gantt.isTaskExists(sel)) {
+    const p = gantt.getTask(sel);
+    t.parent = p.parent || 0;
+    t.start_date = gantt.templates.format_date(p.start_date);
+  }
+  const id = gantt.addTask(t, t.parent || 0);
+  gantt.selectTask(id);
+  gantt.showTask(id);
+  if (!opts.readOnly) gantt.getTask(id) && setTimeout(() => { try { gantt.ext.inlineEditors && gantt.ext.inlineEditors.startEdit(id, 'text'); } catch (e) {} }, 0);
+}
+
+function deleteSelected () {
+  if (opts.readOnly) return;
+  const sel = gantt.getSelectedId();
+  if (sel && gantt.isTaskExists(sel)) gantt.deleteTask(sel);
+}
+
+function gotoToday () { gantt.showDate(new Date()); }
+
+function resetToInitial () {
+  ask(L.confirmReset, yes => {
+    if (!yes) return;
+    gantt.clearAll();
+    loadTasksJson(initialTasksJson, false);
+    dirty = false;
+    updateCount();
+  });
+}
+
+function updateCount () {
+  $('countLbl').textContent = gantt.getTaskCount() + ' ' + L.count;
+}
+
+/* ============================ 正規化・確定 =============================== */
+
+// 確定時: 新規タスク(originalIds に無い id)を "new_N" 連番へ、parent/リンクも追従。
+function normalizeSerialize () {
+  const raw = gantt.serialize();          // {data:[...], links:[...]}(date_format 準拠)
+  const idMap = {};
+  let n = 1;
+  for (const t of raw.data) {
+    if (!originalIds.has(String(t.id))) idMap[String(t.id)] = 'new_' + (n++);
+  }
+  for (const t of raw.data) {
+    const k = String(t.id);
+    if (idMap[k] != null) t.id = idMap[k];
+    if (t.parent != null && t.parent !== 0 && t.parent !== '0') {
+      const pk = String(t.parent);
+      if (idMap[pk] != null) t.parent = idMap[pk];
+    }
+    if (t.progress == null) t.progress = 0;
+  }
+  let ln = 1;
+  for (const l of raw.links) {
+    const sk = String(l.source), tk = String(l.target);
+    if (idMap[sk] != null) l.source = idMap[sk];
+    if (idMap[tk] != null) l.target = idMap[tk];
+    if (!originalLinkIds.has(String(l.id))) l.id = 'new_l_' + (ln++);
+  }
+  return JSON.stringify({ data: raw.data, links: raw.links });
+}
+
+let originalLinkIds = new Set();
+
+function doOK () {
+  const json = normalizeSerialize();
+  sendToHost({ action: 'ok', tasks: json });
+}
+
+function doCancel () {
+  if (dirty) ask(L.confirmDiscard, yes => { if (yes) sendToHost({ action: 'cancel' }); });
+  else sendToHost({ action: 'cancel' });
+}
+
+/* ============================ セットアップ(native から) ================== */
+
+window.zgtSetup = function (optionsJson, locale, m) {
+  L = (locale && String(locale).toLowerCase().startsWith('ja')) ? STR.ja : STR.en;
+  mode = (m === 'export') ? 'export' : 'edit';
+
+  let o = {};
+  if (optionsJson && String(optionsJson).trim()) {
+    try { o = JSON.parse(optionsJson); } catch (e) { o = {}; }   // native 側で検証済みのはず
+  }
+  if (typeof o.title === 'string') opts.title = o.title;
+  if (typeof o.scale === 'string' && ['day', 'week', 'month'].includes(o.scale)) opts.scale = o.scale;
+  if (o.readOnly === true) opts.readOnly = true;
+  if (Array.isArray(o.columns)) opts.columns = o.columns;
+  if (Array.isArray(o.workdays)) opts.workdays = o.workdays.map(Number).filter(x => x >= 0 && x <= 6);
+  if (Array.isArray(o.holidays)) opts.holidays = o.holidays.map(String);
+  if (o.range && typeof o.range === 'object') opts.range = o.range;
+  if (typeof o.format === 'string') opts.format = o.format.toLowerCase() === 'png' ? 'png' : 'pdf';
+  if (typeof o.paper === 'string') opts.paper = o.paper.toUpperCase() === 'A3' ? 'A3' : 'A4';
+  if (typeof o.titleText === 'string') opts.titleText = o.titleText;
+
+  workdaySet = new Set(opts.workdays.length ? opts.workdays : [1, 2, 3, 4, 5]);
+  holidaySet = new Set(opts.holidays);
+
+  applyI18n();
+  document.title = opts.title || L.title;
+  if (mode === 'export') {
+    document.body.classList.add('export');
+    document.documentElement.classList.add('export');
+    $('exportHeader').textContent = opts.titleText || '';
+  }
+};
+
+// DHTMLX 内蔵ロケール("jp"/"en")+ 自前ツールバー文言を反映。
+function applyI18n () {
+  try { gantt.i18n.setLocale(L === STR.ja ? 'jp' : 'en'); } catch (e) {}
+  $('btnAdd').textContent = L.add;
+  $('btnDel').textContent = L.del;
+  $('scaleLbl').textContent = L.scale;
+  $('btnToday').textContent = L.today;
+  $('btnReset').textContent = L.reset;
+  $('btnCancel').textContent = L.cancel;
+  $('btnOK').textContent = L.ok;
+  $('hint').textContent = L.hint;
+  const sb = $('scaleSeg').children;
+  sb[0].textContent = L.day; sb[1].textContent = L.week; sb[2].textContent = L.month;
+}
+
+function loadTasksJson (tasksJson, recordOriginal) {
+  let data = { data: [], links: [] };
+  if (tasksJson && String(tasksJson).trim() && String(tasksJson).trim() !== '{}') {
+    try {
+      const parsed = JSON.parse(tasksJson);
+      data.data = Array.isArray(parsed.data) ? parsed.data : [];
+      data.links = Array.isArray(parsed.links) ? parsed.links : [];
+    } catch (e) {
+      sendToHost({ action: 'error', code: 'parse' });
+      return false;
+    }
+  }
+  if (recordOriginal) {
+    originalIds = new Set(data.data.map(t => String(t.id)));
+    originalLinkIds = new Set(data.links.map(l => String(l.id)));
+    initialTasksJson = JSON.stringify(data);
+  }
+  gantt.parse(data);
+  updateCount();
+  return true;
+}
+
+window.zgtSetTasks = function (tasksJson) {
+  ensureInit();
+  if (!loadTasksJson(tasksJson, true)) return;
+  dirty = false;
+  if (opts.range && opts.range.start) {
+    // 範囲指定時はそのまま
+  } else {
+    setTimeout(() => { try { gantt.showDate(new Date()); } catch (e) {} }, 0);
+  }
+};
+
+/* ============================ イベント結線 =============================== */
+
+$('btnAdd').addEventListener('click', addTask);
+$('btnDel').addEventListener('click', deleteSelected);
+$('btnToday').addEventListener('click', gotoToday);
+$('btnReset').addEventListener('click', resetToInitial);
+$('btnOK').addEventListener('click', doOK);
+$('btnCancel').addEventListener('click', doCancel);
+document.querySelectorAll('#scaleSeg button').forEach(b =>
+  b.addEventListener('click', () => applyScale(b.dataset.scale)));
+
+document.addEventListener('keydown', e => {
+  if ($('ovl').classList.contains('show')) {
+    if (e.key === 'Escape') { $('ovl').classList.remove('show'); if (ovlCb) ovlCb(false); }
+    return;
+  }
+  if (e.key === 'Escape') { doCancel(); return; }
+  if ((e.key === 'Delete' || e.key === 'Backspace')) {
+    const a = document.activeElement;
+    if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return;
+    deleteSelected();
+  }
+});
+
+/* ====================== ブラウザ単体テスト用モック ======================== */
+
+function setupMock () {
+  $('mock').classList.add('show');
+  window.zooBridge = {
+    postMessage: msg => {
+      console.log('[mock bridge]', msg.action, msg);
+      if (msg.action === 'ok') {
+        window.__lastResult = msg.tasks;
+        console.log('[mock] OK tasks JSON:', msg.tasks);
+        try { console.log('[mock] parsed:', JSON.parse(msg.tasks)); } catch (e) {}
+        document.title = '(OK — see console)';
+      }
+      if (msg.action === 'cancel') document.title = '(cancelled)';
+      if (msg.action === 'rendered') {
+        console.log('[mock] export rendered:', msg);
+        document.title = '(rendered ' + msg.w + 'x' + msg.h + ')';
+      }
+      if (msg.action === 'error') console.warn('[mock] error:', msg.code);
+    },
+  };
+
+  const run = (tasksJson) => {
+    const ja = $('mockJa').checked;
+    const exp = $('mockExport').checked;
+    window.zgtSetup(JSON.stringify(mockOptions(exp)), ja ? 'ja' : 'en', exp ? 'export' : 'edit');
+    window.zgtSetTasks(tasksJson);
+  };
+  $('mockGen50').addEventListener('click', () => run(JSON.stringify(sampleTasks())));
+  $('mockGen500').addEventListener('click', () => run(JSON.stringify(loadTasks(500))));
+  $('mockBlank').addEventListener('click', () => run('{}'));
+}
+
+function mockOptions (exp) {
+  const o = {
+    scale: 'week',
+    workdays: [1, 2, 3, 4, 5],
+    holidays: ['2026-07-13', '2026-07-14', '2026-08-11'],
+  };
+  if (exp) { o.format = 'pdf'; o.paper = 'A3'; o.titleText = '案件A　工程表（2026-07-05 現在）'; }
+  return o;
+}
+
+// 50 タスク・階層 3 段・マイルストーン・依存線のサンプル。
+function sampleTasks () {
+  const data = [], links = [];
+  let id = 0;
+  const base = new Date(2026, 6, 6);   // 2026-07-06(月)
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const phases = ['要件定義', '設計', '実装', 'テスト', 'リリース'];
+  let cursor = 0;
+  const proj = ++id;
+  data.push({ id: proj, text: 'プロジェクトX', type: 'project', progress: 0, open: true });
+  phases.forEach((ph, pi) => {
+    const phaseId = ++id;
+    const phStart = addDays(base, cursor);
+    data.push({ id: phaseId, text: ph, type: 'project', parent: proj, progress: 0, open: true,
+      start_date: ymd(phStart), duration: 1 });
+    let prev = 0;
+    const nTasks = 7 + (pi % 3);
+    for (let k = 0; k < nTasks; k++) {
+      const tid = ++id;
+      const st = addDays(base, cursor);
+      const dur = 2 + (k % 4);
+      data.push({ id: tid, text: ph + ' 作業' + (k + 1), parent: phaseId,
+        start_date: ymd(st), duration: dur, progress: Math.min(1, (pi * 0.2 + k * 0.1)) });
+      cursor += dur;
+      if (prev) links.push({ id: 'L' + id, source: prev, target: tid, type: '0' });
+      prev = tid;
+    }
+    // フェーズ末にマイルストーン
+    const ms = ++id;
+    data.push({ id: ms, text: ph + ' 完了', type: 'milestone', parent: phaseId,
+      start_date: ymd(addDays(base, cursor)), duration: 0 });
+    links.push({ id: 'L' + id, source: prev, target: ms, type: '0' });
+    cursor += 1;
+  });
+  return { data, links };
+}
+
+// 500 タスク / ~500 リンクの負荷データ。
+function loadTasks (count) {
+  const data = [], links = [];
+  const base = new Date(2026, 0, 1);
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  let prevInGroup = 0;
+  for (let i = 1; i <= count; i++) {
+    const group = Math.floor((i - 1) / 10);
+    const st = addDays(base, (i % 200));
+    const dur = 1 + (i % 6);
+    const isGroupHead = (i - 1) % 10 === 0;
+    if (isGroupHead) {
+      data.push({ id: i, text: 'グループ' + group, type: 'project', progress: 0, open: group < 3 });
+      prevInGroup = 0;
+    } else {
+      const head = group * 10 + 1;
+      data.push({ id: i, text: 'タスク' + i, parent: head,
+        start_date: ymd(st), duration: dur, progress: (i % 10) / 10 });
+      if (prevInGroup) links.push({ id: 'L' + i, source: prevInGroup, target: i, type: '0' });
+      prevInGroup = i;
+    }
+  }
+  return { data, links };
+}
+
+/* ======================= デバッグ / 自動テスト用 ========================== */
+
+window.__zgt = {
+  get gantt () { return gantt; },
+  state () {
+    return {
+      mode, locale: L === STR.ja ? 'ja' : 'en', scale: curScale,
+      taskCount: gantt.getTaskCount ? gantt.getTaskCount() : 0,
+      dirty, readOnly: opts.readOnly, inited: ganttInited,
+    };
+  },
+  serialize: normalizeSerialize,
+  ok: doOK, cancel: doCancel,
+  setScale: applyScale,
+};
+
+/* =============================== 起動 ==================================== */
+
+applyI18n();
+if (hasNativeBridge()) {
+  sendToHost({ action: 'ready' });
+} else {
+  setupMock();
+}
+</script>
+</body>
+</html>

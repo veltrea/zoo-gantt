@@ -1,0 +1,13 @@
+# build outputs
+/build/
+# /dist/ — 配布物はコミットする(colorpicker/annotate 同様)
+
+# macOS
+.DS_Store
+
+# editor
+*.swp
+*~
+
+# scratch
+/.playwright-mcp/
